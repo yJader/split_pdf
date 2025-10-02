@@ -113,15 +113,34 @@ class PDFSlicer:
 
                 progress.update(task, advance=1)
 
-        # 添加最后一个章节
+        # 添加最后一个章节，但需要找到实际的结束页
         if current_section and self.doc:
-            sections.append((current_section, current_start, len(self.doc) - 1))
+            # 对于最后一个章节，查找下一个有内容的页面作为结束边界
+            # 或者至少包含当前页面
+            last_end = current_start
+
+            # 从当前章节开始页的下一页开始查找，找到下一个可能的章节边界
+            for page_num in range(current_start + 1, len(self.doc)):
+                page_text = self.extract_text_from_page(page_num)
+                # 如果找到另一个日期标题，则以前一页为结束
+                if date_pattern.search(page_text):
+                    last_end = page_num - 1
+                    break
+                # 如果页面几乎没有内容（可能是空页或结束页），可以考虑在此结束
+                elif len(page_text.strip()) > 10:  # 有实质内容
+                    last_end = page_num
+
+            sections.append((current_section, current_start, last_end))
 
         self.sections = sections
         return sections
 
     def extract_section(
-        self, target_title: str, output_path: Path, output_format: str = "pdf"
+        self,
+        target_title: str,
+        output_path: Path,
+        output_format: str = "pdf",
+        include_title: bool = True,
     ) -> bool:
         """
         提取指定标题的章节
@@ -130,6 +149,7 @@ class PDFSlicer:
             target_title: 目标章节标题或序号（如 "1", "2", "3"）
             output_path: 输出文件路径
             output_format: 输出格式 ("pdf", "pptx", "both")
+            include_title: 是否包含第一页（标题页）
 
         Returns:
             是否成功提取
@@ -165,12 +185,29 @@ class PDFSlicer:
             return False
 
         title, start_page, end_page = target_section
-        page_count = end_page - start_page + 1
+
+        # 确定实际要提取的页面范围
+        pages_to_extract = []
+
+        # 如果需要包含标题页且章节不是从第一页开始
+        if include_title and start_page > 0:
+            pages_to_extract.append(0)  # 添加标题页（第1页）
+
+        # 添加章节的所有页面
+        for page_num in range(start_page, end_page + 1):
+            pages_to_extract.append(page_num)
+
+        page_count = len(pages_to_extract)
 
         console.print(f"[green]找到匹配章节:[/green] {title}")
-        console.print(
-            f"[blue]页面范围:[/blue] {start_page + 1} - {end_page + 1} (共 {page_count} 页)"
-        )
+        if include_title and start_page > 0:
+            console.print(
+                f"[blue]页面范围:[/blue] 1 (标题页) + {start_page + 1} - {end_page + 1} (共 {page_count} 页)"
+            )
+        else:
+            console.print(
+                f"[blue]页面范围:[/blue] {start_page + 1} - {end_page + 1} (共 {page_count} 页)"
+            )
 
         # 根据输出格式决定处理方式
         if output_format in ["pdf", "both"]:
@@ -184,7 +221,7 @@ class PDFSlicer:
             ) as progress:
                 task = progress.add_task("正在提取页面...", total=page_count)
 
-                for page_num in range(start_page, end_page + 1):
+                for page_num in pages_to_extract:
                     if self.doc:
                         new_doc.insert_pdf(
                             self.doc, from_page=page_num, to_page=page_num
@@ -212,12 +249,89 @@ class PDFSlicer:
 
             if output_format == "pptx":
                 # 只输出PPTX时，直接从原PDF提取指定页面转换
-                self.extract_pages_to_pptx(start_page, end_page, pptx_path)
+                self.extract_pages_to_pptx_from_list(pages_to_extract, pptx_path)
             else:
                 # 同时输出时，从生成的PDF转换
                 self.pdf_to_pptx(pdf_output_path, pptx_path)
 
         return True
+
+    def extract_pages_to_pptx_from_list(
+        self, page_list: List[int], pptx_path: Path
+    ) -> bool:
+        """
+        根据页面列表提取并转换为PPTX格式
+
+        Args:
+            page_list: 要提取的页面编号列表（从0开始）
+            pptx_path: 输出PPTX文件路径
+
+        Returns:
+            是否成功转换
+        """
+        try:
+            # 创建新的PowerPoint演示文稿
+            prs = Presentation()
+
+            # 设置幻灯片尺寸 (16:9比例)
+            prs.slide_width = Inches(13.33)
+            prs.slide_height = Inches(7.5)
+
+            page_count = len(page_list)
+
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+            ) as progress:
+                task = progress.add_task("正在转换为PPT...", total=page_count)
+
+                for page_num in page_list:
+                    if self.doc and page_num < len(self.doc):
+                        page = self.doc[page_num]
+
+                        # 设置较高的分辨率，提高图像质量
+                        mat = fitz.Matrix(2.0, 2.0)  # 2倍放大，提高清晰度
+                        pix = page.get_pixmap(matrix=mat)
+
+                        # 将像素图转换为PIL图像
+                        img_data = pix.tobytes("png")
+                        img = Image.open(BytesIO(img_data))
+
+                        # 保存临时图像文件
+                        temp_img_path = pptx_path.parent / f"temp_slide_{page_num}.png"
+                        img.save(temp_img_path)
+
+                        # 添加新幻灯片
+                        slide_layout = prs.slide_layouts[6]  # 使用空白布局
+                        slide = prs.slides.add_slide(slide_layout)
+
+                        # 计算图片尺寸以适应幻灯片
+                        slide_width = prs.slide_width
+                        slide_height = prs.slide_height
+
+                        # 添加图片到幻灯片
+                        slide.shapes.add_picture(
+                            str(temp_img_path),
+                            Inches(0),
+                            Inches(0),
+                            slide_width,
+                            slide_height,
+                        )
+
+                        # 删除临时图像文件
+                        temp_img_path.unlink()
+
+                    progress.update(task, advance=1)
+
+            # 保存PowerPoint文件
+            prs.save(str(pptx_path))
+            console.print(f"[green]✓ PPT已保存到:[/green] {pptx_path}")
+            return True
+
+        except Exception as e:
+            console.print(f"[red]转换PPT时出错: {e}[/red]")
+            return False
 
     def extract_pages_to_pptx(
         self, start_page: int, end_page: int, pptx_path: Path
@@ -276,7 +390,11 @@ class PDFSlicer:
 
                         # 添加图片到幻灯片
                         slide.shapes.add_picture(
-                            str(temp_img_path), 0, 0, slide_width, slide_height
+                            str(temp_img_path),
+                            Inches(0),
+                            Inches(0),
+                            slide_width,
+                            slide_height,
                         )
 
                         # 删除临时图像文件
@@ -285,7 +403,7 @@ class PDFSlicer:
                     progress.update(task, advance=1)
 
             # 保存PowerPoint文件
-            prs.save(pptx_path)
+            prs.save(str(pptx_path))
             console.print(f"[green]✓ PPT已保存到:[/green] {pptx_path}")
             return True
 
@@ -347,7 +465,7 @@ class PDFSlicer:
                     progress.update(task, advance=1)
 
             # 保存PPTX文件
-            prs.save(pptx_path)
+            prs.save(str(pptx_path))
             pdf_doc.close()
 
             console.print(f"[green]✓ PPT已保存到:[/green] {pptx_path}")
@@ -419,17 +537,23 @@ def extract(
     to_pptx: bool = typer.Option(
         False, "--pptx", help="输出为PowerPoint格式（而非PDF格式）"
     ),
+    no_title: bool = typer.Option(
+        False, "--no-title", help="不包含第一页（标题页），默认包含"
+    ),
 ):
     """
     根据标题或序号提取PDF章节
 
     [bold green]示例:[/bold green]
 
-    [cyan]# 使用标题提取[/cyan]
+    [cyan]# 使用标题提取（包含标题页）[/cyan]
     [cyan]python split_pdf.py extract presentation.pdf "2025年09月15日"[/cyan]
 
     [cyan]# 使用序号提取（需先运行 list-sections 查看序号）[/cyan]
     [cyan]python split_pdf.py extract presentation.pdf "1"[/cyan]
+
+    [cyan]# 不包含标题页[/cyan]
+    [cyan]python split_pdf.py extract presentation.pdf "1" --no-title[/cyan]
 
     [cyan]# 指定输出文件[/cyan]
     [cyan]python split_pdf.py extract presentation.pdf "2" --output section.pdf[/cyan]
@@ -495,7 +619,10 @@ def extract(
                     output_file = output_file.with_suffix(".pdf")
 
             success = slicer.extract_section(
-                title, output_file, output_format=output_format
+                title,
+                output_file,
+                output_format=output_format,
+                include_title=not no_title,
             )
 
         if success:
@@ -607,8 +734,9 @@ def info():
 1. 查看所有章节: [cyan]python split_pdf.py list-sections file.pdf[/cyan]
 2. 用标题提取章节: [cyan]python split_pdf.py extract file.pdf "2025年09月15日"[/cyan]
 3. 用序号提取章节: [cyan]python split_pdf.py extract file.pdf "1"[/cyan]
-4. 提取并转换为PPT: [cyan]python split_pdf.py extract file.pdf "1" --pptx[/cyan]
-5. 转换整个PDF为PPT: [cyan]python split_pdf.py pdf2ppt file.pdf[/cyan]
+4. 不含标题页提取: [cyan]python split_pdf.py extract file.pdf "1" --no-title[/cyan]
+5. 提取并转换为PPT: [cyan]python split_pdf.py extract file.pdf "1" --pptx[/cyan]
+6. 转换整个PDF为PPT: [cyan]python split_pdf.py pdf2ppt file.pdf[/cyan]
 """
 
     panel = Panel.fit(info_text, title="工具说明", border_style="green")
